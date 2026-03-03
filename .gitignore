@@ -1,0 +1,19 @@
+# ESP-IDF / CMake build outputs
+build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# ESP-IDF local configuration
+sdkconfig
+sdkconfig.old
+
+# IDE/editor
+.vscode/
+.idea/
+
+# OS / misc
+.DS_Store
+Thumbs.db
+*.log
