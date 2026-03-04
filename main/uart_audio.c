@@ -15,6 +15,7 @@
 #include "driver/uart.h"
 #include "esp_hf_client_api.h"
 #include "bt_app_hf.h"
+#include "audio_mixer.h"
 #include "i2s_output.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -314,11 +315,11 @@ static void uart_audio_handle_packet(const uint8_t *pkt, size_t pkt_len)
         uart_audio_ul_flush_internal();
     }
 
-    /* Forward to I2S DAC (or ignore packet audio in test-tone mode). */
+    /* Forward to I2S mixer input (or ignore packet audio in test-tone mode). */
 #if I2S_OUTPUT_USE_TEST_TONE
     (void)len;
 #else
-    i2s_output_write(&pkt[UART_AUDIO_HDR_SIZE], len);
+    audio_mixer_push_uart(&pkt[UART_AUDIO_HDR_SIZE], len);
 #endif
 
     /* Track PCM level at ingress so stats work even without BT connection */
@@ -440,11 +441,17 @@ void uart_audio_init(void)
 #if I2S_OUTPUT_USE_TEST_TONE
     ESP_LOGI(UART_AUDIO_TAG, "I2S test tone enabled: %d Hz amp=%d", I2S_OUTPUT_TEST_TONE_HZ, I2S_OUTPUT_TEST_TONE_AMP);
     xTaskCreate(uart_audio_i2s_tone_task, "i2sTone", 3072, NULL, configMAX_PRIORITIES - 5, &s_i2s_tone_task);
+#else
+    audio_mixer_init(I2S_OUTPUT_DEFAULT_RATE);
+    audio_mixer_set_enabled(true);
 #endif
 }
 
 void uart_audio_send_downlink(const uint8_t *data, size_t len)
 {
+#if !I2S_OUTPUT_USE_TEST_TONE
+    audio_mixer_push_bt(data, len);
+#endif
     uart_audio_send_packet(0, data, len);
 }
 
