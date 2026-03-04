@@ -5,7 +5,7 @@
 
 本示例通过一组命令，演示如何使用 Hands-Free Client 组件的 API 以及其对应效果。你可以使用该示例与实现了 Hands-Free Audio Gateway（HF-AG，免提音频网关）的设备通信（例如智能手机）。
 
-本演示会将音频数据回传到 HFP AG 设备，因此当你把本示例连接到 HFP-AG 设备时，可以听到自己的声音。
+本工程已改造为通过 UART2 将通话音频桥接到 PC（下行播放 + 上行麦克风注入），不再使用板载回传/loopback。
 
 ## 如何使用本示例
 
@@ -45,21 +45,9 @@ ESP32 HFP 支持两种音频数据通路：PCM 和 HCI。
 
     `Component config --> Bluetooth --> Bluedroid Options --> Hands Free/Handset Profile --> audio(SCO) data path --> HCI`.
 
-### 编解码器选择（Codec Choice）
+### 关于音频格式
 
-ESP32 对 HFP 音频数据支持两种编解码器：`CVSD` 和 `mSBC`。
-
-`CVSD` 是默认设置，也是语音音频中广泛使用的编解码器。`mSBC` 则用于在 `HFP` 中提供更好的语音质量。要选择使用哪一个，可在 `menuconfig` 中设置 `Wide Band Speech`：
-
-`Component config --> Bluetooth --> Bluedroid Options --> Wide Band Speech`.
-
-打开 `Wide Band Speech` 表示首选编解码器为 `mSBC`，但实际使用哪一个还取决于 `Data Path` 配置。
-
-- 如果数据通路选择 `PCM`，只能使用 `CVSD`，编解码由硬件负责。同时即使打开 `Wide Band Speech` 也不能使用 `mSBC`，因为 `mSBC` 是在 Bluedroid（蓝牙主机协议栈）中以软件方式实现的。
-
-- 如果数据通路选择 `vHCI` 且打开了 `Wide Band Speech`，编解码由 Bluedroid 完成，并使用 `mSBC`。
-
-- 如果数据通路选择 `vHCI` 且关闭了 `Wide Band Speech`，编解码由硬件负责，并使用 `CVSD`。
+本工程的 UART2 桥接层只处理 **PCM16LE 单声道**（默认 16 kHz），PC 端脚本不再包含 mSBC 码流解析/编解码，也不依赖 ffmpeg。
 
 ### 编译与烧录
 
@@ -74,6 +62,53 @@ idf.py -p PORT flash monitor
 （输入 ``Ctrl-]`` 退出串口监视器。）
 
 完整的 ESP-IDF 配置和构建步骤，请参考 [Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html)。
+
+## UART2 全双工音频桥接（本工程改造点）
+
+本工程将 HFP 的音频数据通路切换为 HCI，并将音频以“原始字节流”方式通过 UART2 全双工传输：
+
+- 下行（AG/手机 → ESP32 → UART2 → PC）
+- 上行（PC → UART2 → ESP32 → AG/手机）
+
+### 关键配置
+
+1) 音频数据通路选择 HCI（否则应用层拿不到音频回调）：
+
+- `Component config --> Bluetooth controller --> BR/EDR Sync(SCO/eSCO) default data path --> HCI`
+- `Component config --> Bluetooth --> Bluedroid Options --> Hands Free/Handset Profile --> audio(SCO) data path --> HCI`
+
+2) 本工程只要求数据通路为 HCI；桥接层输出/注入均为 PCM。
+
+### UART2 参数
+
+- UART：UART2
+- 波特率：2000000
+- 仅 TX/RX（无 RTS/CTS）
+- 默认引脚：TX=GPIO17, RX=GPIO16（如接线不同请修改 [main/uart_audio.c](main/uart_audio.c)）
+
+### PC 端 Python 示例（COM17）
+
+脚本会从串口读取下行音频并落盘到 `downlink.bin`，并支持：
+
+- `--play`：在本机实时播放下行音频（PCM16LE）
+- `--mic`：采集本机麦克风并注入上行音频（PCM16LE）
+
+依赖：
+
+```bash
+pip install pyserial sounddevice
+```
+
+运行：
+
+```bash
+python tools/hfp_uart_bridge.py --port COM17 --baud 2000000 --dump-downlink downlink.bin
+```
+
+可选：
+
+- `--play`：播放下行
+- `--mic`：麦克风上行注入
 
 ## 示例输出
 

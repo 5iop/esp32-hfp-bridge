@@ -1,0 +1,469 @@
+/*
+ * SPDX-FileCopyrightText: 2026
+ *
+ * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ */
+
+#include "uart_audio.h"
+
+#include <inttypes.h>
+#include <stdbool.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "driver/uart.h"
+#include "esp_hf_client_api.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/ringbuf.h"
+
+#define UART_AUDIO_TAG "UART_AUD"
+
+#define UART_AUDIO_UART_NUM UART_NUM_2
+#define UART_AUDIO_BAUDRATE 2000000
+
+// Default pins (adjust here if your wiring differs)
+#define UART_AUDIO_TX_GPIO 17
+#define UART_AUDIO_RX_GPIO 16
+
+#define UART_AUDIO_RX_BUF_SIZE 8192
+#define UART_AUDIO_TX_BUF_SIZE 8192
+
+#define UART_AUDIO_TX_RINGBUF_SIZE 16384
+#define UART_AUDIO_UL_RINGBUF_SIZE 8192
+
+#define UART_AUDIO_MAX_PAYLOAD 512
+
+// Uplink backlog policy: keep latency bounded by dropping old data when the
+// consumer (BT stack) can't keep up. This emulates a lossy link rather than
+// accumulating delay.
+#define UART_AUDIO_UL_MAX_BACKLOG_BYTES 1024
+
+// Packet (before COBS):
+//   dir:1, seq:2, len:2, payload:len
+#define UART_AUDIO_HDR_SIZE 5
+
+static RingbufHandle_t s_tx_rb;
+static RingbufHandle_t s_ul_rb;
+static uint16_t s_dl_seq;
+
+static portMUX_TYPE s_ul_mux = portMUX_INITIALIZER_UNLOCKED;
+static size_t s_ul_available;
+
+static uint32_t s_ul_rx_bytes;
+static uint32_t s_ul_tx_bytes;
+static uint32_t s_ul_rb_dropped;
+static uint32_t s_tx_rb_dropped;
+
+static uint16_t s_ul_last_peak;
+static uint32_t s_ul_last_mean_abs;
+
+static esp_timer_handle_t s_stats_timer;
+
+static volatile bool s_audio_connected;
+
+static void uart_audio_ul_flush_internal(void);
+
+void uart_audio_set_audio_connected(bool connected)
+{
+    s_audio_connected = connected;
+    if (!connected) {
+        uart_audio_ul_flush_internal();
+    }
+}
+
+static void uart_audio_ul_flush_internal(void)
+{
+    if (!s_ul_rb) {
+        return;
+    }
+
+    while (true) {
+        size_t item_size = 0;
+        void *data = xRingbufferReceiveUpTo(s_ul_rb, &item_size, 0, 1024);
+        if (!data) {
+            break;
+        }
+        vRingbufferReturnItem(s_ul_rb, data);
+    }
+
+    portENTER_CRITICAL(&s_ul_mux);
+    s_ul_available = 0;
+    portEXIT_CRITICAL(&s_ul_mux);
+}
+
+static void uart_audio_stats_timer_cb(void *arg)
+{
+    (void)arg;
+    size_t avail;
+    portENTER_CRITICAL(&s_ul_mux);
+    avail = s_ul_available;
+    portEXIT_CRITICAL(&s_ul_mux);
+
+    uint16_t peak = s_ul_last_peak;
+    uint32_t mean_abs = s_ul_last_mean_abs;
+    ESP_LOGI(
+        UART_AUDIO_TAG,
+        "UL stats: rx_bytes=%" PRIu32 " tx_bytes=%" PRIu32 " avail=%u rb_drop=%" PRIu32 " tx_drop=%" PRIu32 " pcm_peak=%u pcm_mean_abs=%" PRIu32,
+        s_ul_rx_bytes,
+        s_ul_tx_bytes,
+        (unsigned)avail,
+        s_ul_rb_dropped,
+        s_tx_rb_dropped,
+        (unsigned)peak,
+        mean_abs);
+}
+
+static TaskHandle_t s_rx_task;
+static TaskHandle_t s_tx_task;
+
+static size_t cobs_encode(const uint8_t *input, size_t length, uint8_t *output)
+{
+    size_t read_index = 0;
+    size_t write_index = 1;
+    size_t code_index = 0;
+    uint8_t code = 1;
+
+    while (read_index < length) {
+        if (input[read_index] == 0) {
+            output[code_index] = code;
+            code = 1;
+            code_index = write_index++;
+            read_index++;
+        } else {
+            output[write_index++] = input[read_index++];
+            code++;
+            if (code == 0xFF) {
+                output[code_index] = code;
+                code = 1;
+                code_index = write_index++;
+            }
+        }
+    }
+
+    output[code_index] = code;
+    return write_index;
+}
+
+static bool cobs_decode(const uint8_t *input, size_t length, uint8_t *output, size_t *out_len)
+{
+    if (length == 0) {
+        return false;
+    }
+
+    size_t read_index = 0;
+    size_t write_index = 0;
+
+    while (read_index < length) {
+        uint8_t code = input[read_index];
+        if (code == 0) {
+            return false;
+        }
+        read_index++;
+
+        size_t copy_len = (size_t)code - 1;
+        if (read_index + copy_len > length) {
+            return false;
+        }
+
+        memcpy(&output[write_index], &input[read_index], copy_len);
+        read_index += copy_len;
+        write_index += copy_len;
+
+        if (code != 0xFF && read_index < length) {
+            output[write_index++] = 0;
+        }
+    }
+
+    *out_len = write_index;
+    return true;
+}
+
+static void uart_audio_tx_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        size_t item_size = 0;
+        uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(s_tx_rb, &item_size, portMAX_DELAY, 512);
+        if (!data || item_size == 0) {
+            continue;
+        }
+        int written = uart_write_bytes(UART_AUDIO_UART_NUM, data, (uint32_t)item_size);
+        (void)written;
+        vRingbufferReturnItem(s_tx_rb, data);
+    }
+}
+
+static void uart_audio_handle_packet(const uint8_t *pkt, size_t pkt_len)
+{
+    if (pkt_len < UART_AUDIO_HDR_SIZE) {
+        return;
+    }
+
+    uint8_t dir = pkt[0];
+    uint16_t len = (uint16_t)pkt[3] | ((uint16_t)pkt[4] << 8);
+    if (UART_AUDIO_HDR_SIZE + len != pkt_len) {
+        return;
+    }
+
+    if (dir != 1) {
+        return;
+    }
+
+    if (len == 0) {
+        return;
+    }
+
+    // If backlog is growing, drop old buffered audio to avoid building latency.
+    size_t avail;
+    portENTER_CRITICAL(&s_ul_mux);
+    avail = s_ul_available;
+    portEXIT_CRITICAL(&s_ul_mux);
+    if (avail >= UART_AUDIO_UL_MAX_BACKLOG_BYTES) {
+        uart_audio_ul_flush_internal();
+    }
+
+    BaseType_t ok = xRingbufferSend(s_ul_rb, (void *)&pkt[UART_AUDIO_HDR_SIZE], len, 0);
+    if (ok != pdTRUE) {
+        s_ul_rb_dropped += len;
+        return;
+    }
+
+    s_ul_rx_bytes += len;
+
+    portENTER_CRITICAL(&s_ul_mux);
+    s_ul_available += len;
+    portEXIT_CRITICAL(&s_ul_mux);
+
+    if (s_audio_connected) {
+        esp_hf_client_outgoing_data_ready();
+    }
+}
+
+static void uart_audio_rx_task(void *arg)
+{
+    (void)arg;
+
+    uint8_t rx_byte;
+    uint8_t cobs_frame[UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD + 32];
+    uint8_t decoded[UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD + 32];
+
+    size_t frame_len = 0;
+
+    while (true) {
+        int r = uart_read_bytes(UART_AUDIO_UART_NUM, &rx_byte, 1, portMAX_DELAY);
+        if (r <= 0) {
+            continue;
+        }
+
+        if (rx_byte == 0) {
+            if (frame_len > 0) {
+                size_t out_len = 0;
+                if (cobs_decode(cobs_frame, frame_len, decoded, &out_len)) {
+                    uart_audio_handle_packet(decoded, out_len);
+                }
+                frame_len = 0;
+            }
+            continue;
+        }
+
+        if (frame_len >= sizeof(cobs_frame)) {
+            frame_len = 0;
+            continue;
+        }
+
+        cobs_frame[frame_len++] = rx_byte;
+    }
+}
+
+void uart_audio_init(void)
+{
+    static bool inited;
+    if (inited) {
+        return;
+    }
+    inited = true;
+
+    uart_config_t cfg = {
+        .baud_rate = UART_AUDIO_BAUDRATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    ESP_ERROR_CHECK(uart_driver_install(UART_AUDIO_UART_NUM, UART_AUDIO_RX_BUF_SIZE, UART_AUDIO_TX_BUF_SIZE, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(UART_AUDIO_UART_NUM, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(UART_AUDIO_UART_NUM, UART_AUDIO_TX_GPIO, UART_AUDIO_RX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
+    s_tx_rb = xRingbufferCreate(UART_AUDIO_TX_RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    s_ul_rb = xRingbufferCreate(UART_AUDIO_UL_RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+
+    if (!s_tx_rb || !s_ul_rb) {
+        ESP_LOGE(UART_AUDIO_TAG, "ringbuffer alloc failed");
+        return;
+    }
+
+    xTaskCreate(uart_audio_rx_task, "uartAudRx", 4096, NULL, configMAX_PRIORITIES - 4, &s_rx_task);
+    xTaskCreate(uart_audio_tx_task, "uartAudTx", 4096, NULL, configMAX_PRIORITIES - 4, &s_tx_task);
+
+    if (!s_stats_timer) {
+        const esp_timer_create_args_t targs = {
+            .callback = &uart_audio_stats_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "uartAudStats",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&targs, &s_stats_timer) == ESP_OK) {
+            (void)esp_timer_start_periodic(s_stats_timer, 2000000); // 2s
+        }
+    }
+
+    ESP_LOGI(UART_AUDIO_TAG, "UART2 audio ready: TX=%d RX=%d baud=%d", UART_AUDIO_TX_GPIO, UART_AUDIO_RX_GPIO, UART_AUDIO_BAUDRATE);
+}
+
+void uart_audio_send_downlink(const uint8_t *data, size_t len)
+{
+    if (!s_tx_rb || !data || len == 0) {
+        return;
+    }
+
+    while (len > 0) {
+        size_t chunk = len;
+        if (chunk > UART_AUDIO_MAX_PAYLOAD) {
+            chunk = UART_AUDIO_MAX_PAYLOAD;
+        }
+
+        uint8_t pkt[UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD];
+        pkt[0] = 0;
+        uint16_t seq = s_dl_seq++;
+        pkt[1] = (uint8_t)(seq & 0xFF);
+        pkt[2] = (uint8_t)((seq >> 8) & 0xFF);
+        pkt[3] = (uint8_t)(chunk & 0xFF);
+        pkt[4] = (uint8_t)((chunk >> 8) & 0xFF);
+        memcpy(&pkt[UART_AUDIO_HDR_SIZE], data, chunk);
+
+        uint8_t encoded[(UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD) + ((UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD) / 254) + 2];
+        size_t encoded_len = cobs_encode(pkt, UART_AUDIO_HDR_SIZE + chunk, encoded);
+        encoded[encoded_len++] = 0;
+
+        BaseType_t ok = xRingbufferSend(s_tx_rb, encoded, encoded_len, 0);
+        if (ok != pdTRUE) {
+            s_tx_rb_dropped += (uint32_t)encoded_len;
+            break;
+        }
+
+        data += chunk;
+        len -= chunk;
+    }
+}
+
+void uart_audio_get_uplink(uint8_t *out, size_t len)
+{
+    if (!out || len == 0) {
+        return;
+    }
+
+    memset(out, 0, len);
+
+    if (!s_ul_rb) {
+        return;
+    }
+
+    size_t got = 0;
+    while (got < len) {
+        size_t item_size = 0;
+        uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(s_ul_rb, &item_size, 0, len - got);
+        if (!data || item_size == 0) {
+            break;
+        }
+        memcpy(out + got, data, item_size);
+        got += item_size;
+        vRingbufferReturnItem(s_ul_rb, data);
+    }
+}
+
+bool uart_audio_try_get_uplink(uint8_t *out, size_t len)
+{
+    if (!out || len == 0) {
+        return false;
+    }
+    if (!s_ul_rb) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_ul_mux);
+    bool enough = (s_ul_available >= len);
+    portEXIT_CRITICAL(&s_ul_mux);
+    if (!enough) {
+        return false;
+    }
+
+    size_t got = 0;
+    while (got < len) {
+        size_t item_size = 0;
+        uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(s_ul_rb, &item_size, 0, len - got);
+        if (!data || item_size == 0) {
+            // Should not happen if s_ul_available was accurate; fail safe.
+            break;
+        }
+        memcpy(out + got, data, item_size);
+        got += item_size;
+        vRingbufferReturnItem(s_ul_rb, data);
+    }
+
+    if (got != len) {
+        // We consumed some bytes but couldn't satisfy a full frame; drop them to avoid
+        // desynchronizing the stream and report underflow.
+        portENTER_CRITICAL(&s_ul_mux);
+        if (s_ul_available >= got) {
+            s_ul_available -= got;
+        } else {
+            s_ul_available = 0;
+        }
+        portEXIT_CRITICAL(&s_ul_mux);
+        return false;
+    }
+
+    // Track a quick PCM level estimate for debugging.
+    // Assumes uplink is PCM16LE.
+    const int16_t *s16 = (const int16_t *)out;
+    size_t samples = len / 2;
+    if (samples > 0) {
+        if (samples > 120) {
+            samples = 120;
+        }
+        uint32_t sum_abs = 0;
+        uint16_t peak = 0;
+        for (size_t i = 0; i < samples; i++) {
+            int32_t v = s16[i];
+            if (v < 0) {
+                v = -v;
+            }
+            sum_abs += (uint32_t)v;
+            if ((uint32_t)v > peak) {
+                peak = (uint16_t)v;
+            }
+        }
+        s_ul_last_peak = peak;
+        s_ul_last_mean_abs = sum_abs / (uint32_t)samples;
+    }
+
+    portENTER_CRITICAL(&s_ul_mux);
+    s_ul_available -= len;
+    portEXIT_CRITICAL(&s_ul_mux);
+    s_ul_tx_bytes += (uint32_t)len;
+    return true;
+}
+
+void uart_audio_flush_uplink(void)
+{
+    if (!s_ul_rb) {
+        return;
+    }
+
+    uart_audio_ul_flush_internal();
+}
