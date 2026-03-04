@@ -229,19 +229,34 @@ def main() -> int:
 
         pcm_q = bytearray()
         pcm_lock = threading.Lock()
+        pcm_evt = threading.Event()
+
+        ul_chunk = int(args.ul_chunk_bytes)
+        if ul_chunk <= 0:
+            ul_chunk = 240
+        ul_chunk &= ~1  # int16 alignment
+        if ul_chunk <= 0:
+            ul_chunk = 240
+
+        # Align mic capture blocksize to uplink chunk (frames = bytes/2).
+        # Smaller blocks reduce buffering latency but may be less stable on some devices.
+        input_block_frames = ul_chunk // 2
+        if input_block_frames < 60:
+            input_block_frames = 60
 
         def cb(indata, frames, time_info, status):
             # indata is a raw bytes-like buffer for RawInputStream
             _ = (frames, time_info, status)
             with pcm_lock:
                 pcm_q.extend(indata)
+            pcm_evt.set()
 
         try:
             istream = sd.RawInputStream(
                 samplerate=args.sample_rate,
                 channels=1,
                 dtype="int16",
-                blocksize=audio_block_frames,
+                blocksize=input_block_frames,
                 latency="low",
                 callback=cb,
             )
@@ -252,15 +267,12 @@ def main() -> int:
 
         nonlocal ul_tail
 
-        ul_chunk = int(args.ul_chunk_bytes)
-        if ul_chunk <= 0:
-            ul_chunk = 240
-        ul_chunk &= ~1  # int16 alignment
-        if ul_chunk <= 0:
-            ul_chunk = 240
-
         try:
             while not stop_evt.is_set():
+                # Wait for mic callback to enqueue data (reduces polling latency).
+                pcm_evt.wait(0.05)
+                pcm_evt.clear()
+
                 with pcm_lock:
                     if pcm_q:
                         chunk = bytes(pcm_q)
@@ -270,11 +282,10 @@ def main() -> int:
 
                 if chunk:
                     ul_tail += chunk
-                    while len(ul_tail) >= ul_chunk:
-                        send_uplink_payload(ul_tail[:ul_chunk])
-                        ul_tail = ul_tail[ul_chunk:]
-                else:
-                    time.sleep(0.002)
+
+                while len(ul_tail) >= ul_chunk:
+                    send_uplink_payload(ul_tail[:ul_chunk])
+                    ul_tail = ul_tail[ul_chunk:]
         finally:
             try:
                 istream.stop()
