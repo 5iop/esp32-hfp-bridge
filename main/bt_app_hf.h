@@ -18,5 +18,9 @@
  */
 void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *param);
 
+// Handle control command payload from UART bridge (dir=2 packet payload).
+// Supported commands: "hangup", "dtmf:<c>", "audio_on", "audio_off".
+bool bt_app_hf_handle_uart_control(const uint8_t *payload, uint16_t len);
+
 
 #endif /* __BT_APP_HF_H__*/

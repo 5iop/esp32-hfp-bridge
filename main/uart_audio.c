@@ -14,6 +14,7 @@
 #include "esp_timer.h"
 #include "driver/uart.h"
 #include "esp_hf_client_api.h"
+#include "bt_app_hf.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
@@ -21,7 +22,7 @@
 #define UART_AUDIO_TAG "UART_AUD"
 
 #define UART_AUDIO_UART_NUM UART_NUM_2
-#define UART_AUDIO_BAUDRATE 2000000
+#define UART_AUDIO_BAUDRATE 1500000
 
 // Default pins (adjust here if your wiring differs)
 #define UART_AUDIO_TX_GPIO 17
@@ -64,6 +65,43 @@ static esp_timer_handle_t s_stats_timer;
 static volatile bool s_audio_connected;
 
 static void uart_audio_ul_flush_internal(void);
+static size_t cobs_encode(const uint8_t *input, size_t length, uint8_t *output);
+
+static void uart_audio_send_packet(uint8_t dir, const uint8_t *data, size_t len)
+{
+    if (!s_tx_rb || !data || len == 0) {
+        return;
+    }
+
+    while (len > 0) {
+        size_t chunk = len;
+        if (chunk > UART_AUDIO_MAX_PAYLOAD) {
+            chunk = UART_AUDIO_MAX_PAYLOAD;
+        }
+
+        uint8_t pkt[UART_AUDIO_HDR_SIZE + chunk];
+        pkt[0] = dir;
+        uint16_t seq = s_dl_seq++;
+        pkt[1] = (uint8_t)(seq & 0xFF);
+        pkt[2] = (uint8_t)((seq >> 8) & 0xFF);
+        pkt[3] = (uint8_t)(chunk & 0xFF);
+        pkt[4] = (uint8_t)((chunk >> 8) & 0xFF);
+        memcpy(&pkt[UART_AUDIO_HDR_SIZE], data, chunk);
+
+        uint8_t encoded[(UART_AUDIO_HDR_SIZE + chunk) + ((UART_AUDIO_HDR_SIZE + chunk) / 254) + 2];
+        size_t encoded_len = cobs_encode(pkt, UART_AUDIO_HDR_SIZE + chunk, encoded);
+        encoded[encoded_len++] = 0;
+
+        BaseType_t ok = xRingbufferSend(s_tx_rb, encoded, encoded_len, 0);
+        if (ok != pdTRUE) {
+            s_tx_rb_dropped += (uint32_t)encoded_len;
+            break;
+        }
+
+        data += chunk;
+        len -= chunk;
+    }
+}
 
 void uart_audio_set_audio_connected(bool connected)
 {
@@ -207,11 +245,16 @@ static void uart_audio_handle_packet(const uint8_t *pkt, size_t pkt_len)
         return;
     }
 
-    if (dir != 1) {
+    if (len == 0) {
         return;
     }
 
-    if (len == 0) {
+    if (dir == 2) {
+        (void)bt_app_hf_handle_uart_control(&pkt[UART_AUDIO_HDR_SIZE], len);
+        return;
+    }
+
+    if (dir != 1) {
         return;
     }
 
@@ -327,38 +370,15 @@ void uart_audio_init(void)
 
 void uart_audio_send_downlink(const uint8_t *data, size_t len)
 {
-    if (!s_tx_rb || !data || len == 0) {
+    uart_audio_send_packet(0, data, len);
+}
+
+void uart_audio_send_control_event(const char *text)
+{
+    if (!text || text[0] == '\0') {
         return;
     }
-
-    while (len > 0) {
-        size_t chunk = len;
-        if (chunk > UART_AUDIO_MAX_PAYLOAD) {
-            chunk = UART_AUDIO_MAX_PAYLOAD;
-        }
-
-        uint8_t pkt[UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD];
-        pkt[0] = 0;
-        uint16_t seq = s_dl_seq++;
-        pkt[1] = (uint8_t)(seq & 0xFF);
-        pkt[2] = (uint8_t)((seq >> 8) & 0xFF);
-        pkt[3] = (uint8_t)(chunk & 0xFF);
-        pkt[4] = (uint8_t)((chunk >> 8) & 0xFF);
-        memcpy(&pkt[UART_AUDIO_HDR_SIZE], data, chunk);
-
-        uint8_t encoded[(UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD) + ((UART_AUDIO_HDR_SIZE + UART_AUDIO_MAX_PAYLOAD) / 254) + 2];
-        size_t encoded_len = cobs_encode(pkt, UART_AUDIO_HDR_SIZE + chunk, encoded);
-        encoded[encoded_len++] = 0;
-
-        BaseType_t ok = xRingbufferSend(s_tx_rb, encoded, encoded_len, 0);
-        if (ok != pdTRUE) {
-            s_tx_rb_dropped += (uint32_t)encoded_len;
-            break;
-        }
-
-        data += chunk;
-        len -= chunk;
-    }
+    uart_audio_send_packet(2, (const uint8_t *)text, strlen(text));
 }
 
 void uart_audio_get_uplink(uint8_t *out, size_t len)

@@ -34,6 +34,9 @@ bool uart_audio_try_get_uplink(uint8_t *out, size_t len);
 
 void uart_audio_flush_uplink(void);
 
+// Send control/status text event to host over UART bridge (dir=2 packet payload).
+void uart_audio_send_control_event(const char *text);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#include <ctype.h>
+#include <stdio.h>
 #include "esp_log.h"
 
 #include "bt_app_core.h"
@@ -172,6 +174,157 @@ extern esp_bd_addr_t peer_addr;
 // If you want to connect a specific device, add it's address here
 // esp_bd_addr_t peer_addr = {0xac, 0x67, 0xb2, 0x53, 0x77, 0xbe};
 
+typedef enum {
+    HF_UART_CTRL_HANGUP = 1,
+    HF_UART_CTRL_DTMF,
+    HF_UART_CTRL_AUDIO_ON,
+    HF_UART_CTRL_AUDIO_OFF,
+    HF_UART_CTRL_QUERY_CALL,
+} hf_uart_ctrl_opcode_t;
+
+typedef struct {
+    uint8_t opcode;
+    uint8_t arg;
+} hf_uart_ctrl_cmd_t;
+
+enum {
+    BT_APP_HF_UART_CTRL_EVT = 0x7000,
+};
+
+static esp_hf_client_connection_state_t s_conn_state = ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED;
+static esp_hf_client_audio_state_t s_audio_state = ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED;
+static esp_hf_call_status_t s_call_status = ESP_HF_CALL_STATUS_NO_CALLS;
+static esp_hf_call_setup_status_t s_call_setup_status = ESP_HF_CALL_SETUP_STATUS_IDLE;
+static esp_hf_call_held_status_t s_call_held_status = ESP_HF_CALL_HELD_STATUS_NONE;
+
+static bool bt_app_hf_has_active_or_setup_call(void)
+{
+    return (s_call_status == ESP_HF_CALL_STATUS_CALL_IN_PROGRESS) ||
+           (s_call_setup_status != ESP_HF_CALL_SETUP_STATUS_IDLE);
+}
+
+static bool bt_app_hf_is_valid_dtmf(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return true;
+    }
+    if (c == '*' || c == '#') {
+        return true;
+    }
+    if (c >= 'A' && c <= 'D') {
+        return true;
+    }
+    return false;
+}
+
+static void bt_app_hf_uart_ctrl_evt_handler(uint16_t event, void *param)
+{
+    if (event != BT_APP_HF_UART_CTRL_EVT || !param) {
+        return;
+    }
+
+    hf_uart_ctrl_cmd_t *cmd = (hf_uart_ctrl_cmd_t *)param;
+    switch (cmd->opcode) {
+        case HF_UART_CTRL_HANGUP:
+            ESP_LOGI(BT_HF_TAG, "UART CTRL: hangup");
+            if (!bt_app_hf_has_active_or_setup_call()) {
+                uart_audio_send_control_event("resp:hangup no_call");
+            } else {
+                (void)esp_hf_client_reject_call();
+                (void)esp_hf_client_disconnect_audio(peer_addr);
+                uart_audio_send_control_event("resp:hangup ok");
+            }
+            break;
+        case HF_UART_CTRL_DTMF:
+            ESP_LOGI(BT_HF_TAG, "UART CTRL: dtmf %c", (char)cmd->arg);
+            if (!bt_app_hf_has_active_or_setup_call()) {
+                uart_audio_send_control_event("resp:dtmf no_call");
+            } else {
+                (void)esp_hf_client_send_dtmf((char)cmd->arg);
+                uart_audio_send_control_event("resp:dtmf ok");
+            }
+            break;
+        case HF_UART_CTRL_AUDIO_ON:
+            ESP_LOGI(BT_HF_TAG, "UART CTRL: audio_on");
+            (void)esp_hf_client_connect_audio(peer_addr);
+            uart_audio_send_control_event("resp:audio_on ok");
+            break;
+        case HF_UART_CTRL_AUDIO_OFF:
+            ESP_LOGI(BT_HF_TAG, "UART CTRL: audio_off");
+            (void)esp_hf_client_disconnect_audio(peer_addr);
+            uart_audio_send_control_event("resp:audio_off ok");
+            break;
+        case HF_UART_CTRL_QUERY_CALL:
+        {
+            char status[128];
+            const char *summary = bt_app_hf_has_active_or_setup_call() ? "in_call" : "no_call";
+            int n = snprintf(status,
+                             sizeof(status),
+                             "state:conn=%d audio=%d call=%d setup=%d held=%d summary=%s",
+                             (int)s_conn_state,
+                             (int)s_audio_state,
+                             (int)s_call_status,
+                             (int)s_call_setup_status,
+                             (int)s_call_held_status,
+                             summary);
+            if (n > 0) {
+                uart_audio_send_control_event(status);
+            }
+            break;
+        }
+        default:
+            ESP_LOGW(BT_HF_TAG, "UART CTRL: unknown opcode=%u", (unsigned)cmd->opcode);
+            break;
+    }
+}
+
+bool bt_app_hf_handle_uart_control(const uint8_t *payload, uint16_t len)
+{
+    if (!payload || len == 0) {
+        return false;
+    }
+
+    char cmd_text[32];
+    size_t n = len;
+    if (n >= sizeof(cmd_text)) {
+        n = sizeof(cmd_text) - 1;
+    }
+    memcpy(cmd_text, payload, n);
+    cmd_text[n] = '\0';
+
+    hf_uart_ctrl_cmd_t cmd = {0};
+
+    if (strcmp(cmd_text, "hangup") == 0 || strcmp(cmd_text, "hu") == 0) {
+        cmd.opcode = HF_UART_CTRL_HANGUP;
+    } else if (strcmp(cmd_text, "audio_on") == 0) {
+        cmd.opcode = HF_UART_CTRL_AUDIO_ON;
+    } else if (strcmp(cmd_text, "audio_off") == 0) {
+        cmd.opcode = HF_UART_CTRL_AUDIO_OFF;
+    } else if (strcmp(cmd_text, "query_call") == 0 || strcmp(cmd_text, "status") == 0 || strcmp(cmd_text, "qs") == 0) {
+        cmd.opcode = HF_UART_CTRL_QUERY_CALL;
+    } else if (strncmp(cmd_text, "dtmf:", 5) == 0 && cmd_text[5] != '\0' && cmd_text[6] == '\0') {
+        char tone = cmd_text[5];
+        if (tone >= 'a' && tone <= 'd') {
+            tone = (char)toupper((int)tone);
+        }
+        if (!bt_app_hf_is_valid_dtmf(tone)) {
+            ESP_LOGW(BT_HF_TAG, "UART CTRL invalid dtmf: %s", cmd_text);
+            return false;
+        }
+        cmd.opcode = HF_UART_CTRL_DTMF;
+        cmd.arg = (uint8_t)tone;
+    } else {
+        ESP_LOGW(BT_HF_TAG, "UART CTRL unsupported: %s", cmd_text);
+        return false;
+    }
+
+    return bt_app_work_dispatch(bt_app_hf_uart_ctrl_evt_handler,
+                                BT_APP_HF_UART_CTRL_EVT,
+                                &cmd,
+                                sizeof(cmd),
+                                NULL);
+}
+
 #if CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI
 
 static uint32_t bt_app_hf_client_outgoing_cb(uint8_t *p_buf, uint32_t sz)
@@ -200,11 +353,20 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
     switch (event) {
         case ESP_HF_CLIENT_CONNECTION_STATE_EVT:
         {
+            s_conn_state = param->conn_stat.state;
             ESP_LOGI(BT_HF_TAG, "--connection state %s, peer feats 0x%"PRIx32", chld_feats 0x%"PRIx32,
                     c_connection_state_str[param->conn_stat.state],
                     param->conn_stat.peer_feat,
                     param->conn_stat.chld_feat);
             memcpy(peer_addr,param->conn_stat.remote_bda,ESP_BD_ADDR_LEN);
+
+#if CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI
+            if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_SLC_CONNECTED) {
+                uart_audio_send_control_event("evt:slc_connected");
+            } else if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
+                uart_audio_send_control_event("evt:disconnected");
+            }
+#endif
 
             if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_SLC_CONNECTED) {
                 // Best-effort: ensure AG doesn't keep mic gain at 0.
@@ -216,6 +378,7 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 
         case ESP_HF_CLIENT_AUDIO_STATE_EVT:
         {
+            s_audio_state = param->audio_stat.state;
             ESP_LOGI(BT_HF_TAG, "--audio state %s",
                     c_audio_state_str[param->audio_stat.state]);
     #if CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI
@@ -228,11 +391,13 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
                 uart_audio_set_audio_connected(true);
                 esp_hf_client_register_data_callback(bt_app_hf_client_incoming_cb,
                                                     bt_app_hf_client_outgoing_cb);
+                uart_audio_send_control_event("evt:audio_connected");
             } else {
                 // Covers DISCONNECTED and any transient states (e.g. disconnecting),
                 // so we won't poke the BT stack when air mode is no longer valid.
                 uart_audio_set_audio_connected(false);
                 uart_audio_flush_uplink();
+                uart_audio_send_control_event("evt:audio_disconnected");
             }
     #endif /* #if CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI */
             break;
@@ -282,13 +447,22 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 
         case ESP_HF_CLIENT_CIND_CALL_EVT:
         {
+            s_call_status = param->call.status;
             ESP_LOGI(BT_HF_TAG, "--Call indicator %s",
                     c_call_str[param->call.status]);
+#if CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI
+            if (param->call.status == ESP_HF_CALL_STATUS_CALL_IN_PROGRESS) {
+                uart_audio_send_control_event("evt:call_active");
+            } else {
+                uart_audio_send_control_event("evt:call_idle");
+            }
+#endif
             break;
         }
 
         case ESP_HF_CLIENT_CIND_CALL_SETUP_EVT:
         {
+            s_call_setup_status = param->call_setup.status;
             ESP_LOGI(BT_HF_TAG, "--Call setup indicator %s",
                     c_call_setup_str[param->call_setup.status]);
             break;
@@ -296,6 +470,7 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 
         case ESP_HF_CLIENT_CIND_CALL_HELD_EVT:
         {
+            s_call_held_status = param->call_held.status;
             ESP_LOGI(BT_HF_TAG, "--Call held indicator %s",
                     c_call_held_str[param->call_held.status]);
             break;

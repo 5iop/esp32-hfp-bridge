@@ -59,8 +59,8 @@ def cobs_decode(data: bytes) -> bytes:
 
 
 def build_packet(direction: int, seq: int, payload: bytes) -> bytes:
-    if direction not in (0, 1):
-        raise ValueError("direction must be 0 or 1")
+    if direction not in (0, 1, 2):
+        raise ValueError("direction must be 0, 1 or 2")
     if len(payload) > 0xFFFF:
         raise ValueError("payload too large")
     header = struct.pack("<BHH", direction, seq & 0xFFFF, len(payload))
@@ -89,7 +89,7 @@ def try_import_sounddevice():
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="COM17")
-    ap.add_argument("--baud", type=int, default=2000000)
+    ap.add_argument("--baud", type=int, default=1500000)
     ap.add_argument("--dump-downlink", default="downlink.bin")
     ap.add_argument("--play", action="store_true", help="play downlink audio locally (PCM16LE)")
     ap.add_argument("--mic", action="store_true", help="capture microphone and inject uplink audio (PCM16LE)")
@@ -102,6 +102,17 @@ def main() -> int:
     )
     ap.add_argument("--stats", action="store_true", help="periodically print link statistics")
     ap.add_argument("--stats-interval", type=float, default=2.0, help="seconds between stats prints")
+    ap.add_argument(
+        "--cmd",
+        action="append",
+        default=[],
+        help="send control command to ESP (repeatable): hangup, dtmf:5, audio_on, audio_off, query_call",
+    )
+    ap.add_argument(
+        "--stdin-cmd",
+        action="store_true",
+        help="enable interactive command input from stdin",
+    )
     args = ap.parse_args()
 
     # Non-blocking serial I/O to avoid adding up to `timeout` worth of latency.
@@ -119,6 +130,7 @@ def main() -> int:
 
     rx_buf = bytearray()
     ul_seq = 0
+    ctrl_seq = 0
 
     tx_lock = threading.Lock()
     ul_tail = b""
@@ -141,6 +153,8 @@ def main() -> int:
     ul_pkt = 0
     ul_bytes = 0
     ul_write_drop = 0
+    ctrl_pkt = 0
+    ctrl_bad = 0
 
     def send_uplink_payload(payload: bytes):
         nonlocal ul_seq
@@ -158,6 +172,59 @@ def main() -> int:
                 ser.write(frame)
             except (serial.SerialTimeoutException, OSError):
                 ul_write_drop += 1
+
+    def normalize_control_command(text: str):
+        cmd = text.strip()
+        if not cmd:
+            return None
+
+        low = cmd.lower()
+        if low in ("hangup", "hu", "end", "endcall"):
+            return "hangup"
+        if low in ("audio_on", "aon", "cona"):
+            return "audio_on"
+        if low in ("audio_off", "aoff", "disa"):
+            return "audio_off"
+        if low in ("query_call", "status", "qs"):
+            return "query_call"
+
+        tone = None
+        if low.startswith("dtmf:") and len(cmd) == 6:
+            tone = cmd[-1]
+        elif low.startswith("dtmf ") and len(cmd) == 6:
+            tone = cmd[-1]
+
+        if tone is None:
+            return None
+
+        if tone in "0123456789*#":
+            return f"dtmf:{tone}"
+        up = tone.upper()
+        if up in "ABCD":
+            return f"dtmf:{up}"
+        return None
+
+    def send_control_command(raw_cmd: str):
+        nonlocal ctrl_seq, ctrl_pkt, ctrl_bad
+        cmd = normalize_control_command(raw_cmd)
+        if not cmd:
+            ctrl_bad += 1
+            print(f"[ctrl] invalid command: {raw_cmd}", file=sys.stderr)
+            return False
+
+        ctrl_seq = (ctrl_seq + 1) & 0xFFFF
+        pkt = build_packet(2, ctrl_seq, cmd.encode("ascii"))
+        frame = cobs_encode(pkt) + b"\x00"
+        with tx_lock:
+            try:
+                ser.write(frame)
+            except (serial.SerialTimeoutException, OSError) as e:
+                print(f"[ctrl] write failed for {cmd}: {e}", file=sys.stderr)
+                return False
+
+        ctrl_pkt += 1
+        print(f"[ctrl] sent: {cmd}")
+        return True
 
     def maybe_print_stats(now_t: float):
         nonlocal last_stats_t
@@ -179,7 +246,8 @@ def main() -> int:
             f"t={elapsed:.1f}s "
             f"DL pkt={dl_pkt} bytes={dl_bytes} kbps={dl_kbps:.1f} "
             f"UL pkt={ul_pkt} bytes={ul_bytes} kbps={ul_kbps:.1f} "
-            f"bad_cobs={dl_bad_cobs} bad_pkt={dl_bad_pkt} ul_write_drop={ul_write_drop}"
+            f"bad_cobs={dl_bad_cobs} bad_pkt={dl_bad_pkt} ul_write_drop={ul_write_drop} "
+            f"ctrl_sent={ctrl_pkt} ctrl_bad={ctrl_bad}"
         )
         print(f"[stats] DL payload_len top: {top_lens}")
 
@@ -303,12 +371,40 @@ def main() -> int:
         mic_th = threading.Thread(target=mic_capture_and_send_worker, daemon=True)
         mic_th.start()
 
+    cmd_th = None
+
+    def stdin_command_worker():
+        while not stop_evt.is_set():
+            try:
+                line = sys.stdin.readline()
+            except Exception:
+                return
+            if not line:
+                time.sleep(0.05)
+                continue
+            text = line.strip()
+            if not text:
+                continue
+            if text.lower() in ("quit", "exit"):
+                stop_evt.set()
+                return
+            send_control_command(text)
+
+    if args.stdin_cmd:
+        cmd_th = threading.Thread(target=stdin_command_worker, daemon=True)
+        cmd_th.start()
+
     print(f"Listening on {args.port} @ {args.baud}")
     print(f"Downlink dump: {args.dump_downlink}")
     if args.play:
         print(f"Playback enabled (pcm16le) @ {args.sample_rate} Hz")
     if args.mic:
         print(f"Microphone injection enabled (pcm16le) @ {args.sample_rate} Hz")
+    if args.stdin_cmd:
+        print("Control stdin enabled: hangup | dtmf:<0-9*#A-D> | audio_on | audio_off | query_call")
+
+    for cmd in args.cmd:
+        send_control_command(cmd)
 
     try:
         while True:
@@ -334,6 +430,20 @@ def main() -> int:
                     direction, seq, payload = parse_packet(pkt)
                 except Exception:
                     dl_bad_cobs += 1
+                    continue
+
+                if direction == 2:
+                    if payload:
+                        try:
+                            text = payload.decode("utf-8", errors="replace")
+                        except Exception:
+                            text = repr(payload)
+                        if text.startswith("state:"):
+                            print(f"[state] seq={seq} {text}")
+                        elif text.startswith("resp:"):
+                            print(f"[resp] seq={seq} {text}")
+                        else:
+                            print(f"[evt] seq={seq} {text}")
                     continue
 
                 if direction != 0:

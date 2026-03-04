@@ -22,6 +22,8 @@ static void bt_app_work_dispatched(bt_app_msg_t *msg);
 static QueueHandle_t bt_app_task_queue = NULL;
 static TaskHandle_t bt_app_task_handle = NULL;
 
+#define BT_APP_TASK_STACK_SIZE 4096
+
 bool bt_app_work_dispatch(bt_app_cb_t p_cback, uint16_t event, void *p_params, int param_len, bt_app_copy_cb_t p_copy_cback)
 {
     ESP_LOGD(BT_APP_CORE_TAG, "%s event 0x%x, param len %d", __func__, event, param_len);
@@ -97,7 +99,7 @@ static void bt_app_task_handler(void *arg)
 void bt_app_task_start_up(void)
 {
     bt_app_task_queue = xQueueCreate(10, sizeof(bt_app_msg_t));
-    xTaskCreate(bt_app_task_handler, "BtAppT", 2048, NULL, configMAX_PRIORITIES - 3, &bt_app_task_handle);
+    xTaskCreate(bt_app_task_handler, "BtAppT", BT_APP_TASK_STACK_SIZE, NULL, configMAX_PRIORITIES - 3, &bt_app_task_handle);
     return;
 }
 
