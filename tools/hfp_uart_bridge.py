@@ -104,7 +104,8 @@ def main() -> int:
     ap.add_argument("--stats-interval", type=float, default=2.0, help="seconds between stats prints")
     args = ap.parse_args()
 
-    ser = serial.Serial(args.port, args.baud, timeout=0.1)
+    # Non-blocking serial I/O to avoid adding up to `timeout` worth of latency.
+    ser = serial.Serial(args.port, args.baud, timeout=0, write_timeout=0)
 
     dump = open(args.dump_downlink, "ab", buffering=0)
 
@@ -124,6 +125,11 @@ def main() -> int:
 
     stop_evt = threading.Event()
 
+    # 16 kHz PCM16LE: 120 frames == 7.5 ms, 240 bytes.
+    # Keep chunks small to reduce buffering latency.
+    audio_block_frames = 120
+    playback_chunk_bytes = 240 * 4
+
     # Stats
     t0 = time.monotonic()
     last_stats_t = t0
@@ -134,10 +140,12 @@ def main() -> int:
     dl_bad_pkt = 0
     ul_pkt = 0
     ul_bytes = 0
+    ul_write_drop = 0
 
     def send_uplink_payload(payload: bytes):
         nonlocal ul_seq
         nonlocal ul_pkt, ul_bytes
+        nonlocal ul_write_drop
         if not payload:
             return
         ul_pkt += 1
@@ -146,7 +154,10 @@ def main() -> int:
         pkt = build_packet(1, ul_seq, payload)
         frame = cobs_encode(pkt) + b"\x00"
         with tx_lock:
-            ser.write(frame)
+            try:
+                ser.write(frame)
+            except (serial.SerialTimeoutException, OSError):
+                ul_write_drop += 1
 
     def maybe_print_stats(now_t: float):
         nonlocal last_stats_t
@@ -168,7 +179,7 @@ def main() -> int:
             f"t={elapsed:.1f}s "
             f"DL pkt={dl_pkt} bytes={dl_bytes} kbps={dl_kbps:.1f} "
             f"UL pkt={ul_pkt} bytes={ul_bytes} kbps={ul_kbps:.1f} "
-            f"bad_cobs={dl_bad_cobs} bad_pkt={dl_bad_pkt}"
+            f"bad_cobs={dl_bad_cobs} bad_pkt={dl_bad_pkt} ul_write_drop={ul_write_drop}"
         )
         print(f"[stats] DL payload_len top: {top_lens}")
 
@@ -184,7 +195,8 @@ def main() -> int:
                 samplerate=args.sample_rate,
                 channels=1,
                 dtype="int16",
-                blocksize=0,
+                blocksize=audio_block_frames,
+                latency="low",
             )
             stream.start()
         except Exception as e:
@@ -195,8 +207,8 @@ def main() -> int:
             while not stop_evt.is_set():
                 with dl_pcm_lock:
                     if dl_pcm_q:
-                        pcm = bytes(dl_pcm_q[:4096])
-                        del dl_pcm_q[:4096]
+                        pcm = bytes(dl_pcm_q[:playback_chunk_bytes])
+                        del dl_pcm_q[:playback_chunk_bytes]
                     else:
                         pcm = b""
                 if not pcm:
@@ -229,7 +241,8 @@ def main() -> int:
                 samplerate=args.sample_rate,
                 channels=1,
                 dtype="int16",
-                blocksize=0,
+                blocksize=audio_block_frames,
+                latency="low",
                 callback=cb,
             )
             istream.start()
@@ -289,7 +302,8 @@ def main() -> int:
     try:
         while True:
             now_t = time.monotonic()
-            chunk = ser.read(4096)
+            n = ser.in_waiting
+            chunk = ser.read(4096 if n > 4096 else n) if n else b""
             if chunk:
                 rx_buf.extend(chunk)
 
@@ -330,7 +344,7 @@ def main() -> int:
                                 dl_pcm_q.extend(pcm)
 
             if not chunk:
-                time.sleep(0.005)
+                time.sleep(0.001)
 
             maybe_print_stats(time.monotonic())
 
