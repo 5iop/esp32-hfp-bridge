@@ -47,6 +47,16 @@
 //   dir:1, seq:2, len:2, payload:len
 #define UART_AUDIO_HDR_SIZE 5
 
+/* I2S playback route:
+ * 0 = mix UART uplink (dir=1) and BT downlink
+ * 1 = UART uplink (dir=1) direct to I2S ring buffer
+ * 2 = BT downlink direct to I2S ring buffer
+ */
+#define UART_AUDIO_I2S_ROUTE_MIXED      0
+#define UART_AUDIO_I2S_ROUTE_UART_ONLY  1
+#define UART_AUDIO_I2S_ROUTE_BT_ONLY    2
+#define UART_AUDIO_I2S_ROUTE            UART_AUDIO_I2S_ROUTE_UART_ONLY
+
 static RingbufHandle_t s_tx_rb;
 static RingbufHandle_t s_ul_rb;
 static uint16_t s_dl_seq;
@@ -315,11 +325,19 @@ static void uart_audio_handle_packet(const uint8_t *pkt, size_t pkt_len)
         uart_audio_ul_flush_internal();
     }
 
-    /* Forward to I2S mixer input (or ignore packet audio in test-tone mode). */
+    /* Forward to I2S according to playback route (or ignore in test-tone mode). */
 #if I2S_OUTPUT_USE_TEST_TONE
     (void)len;
 #else
+  #if UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_MIXED
     audio_mixer_push_uart(&pkt[UART_AUDIO_HDR_SIZE], len);
+  #elif UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_UART_ONLY
+    i2s_output_write(&pkt[UART_AUDIO_HDR_SIZE], len);
+  #elif UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_BT_ONLY
+    /* UART source is not used for I2S in BT-only route. */
+  #else
+  #error "Invalid UART_AUDIO_I2S_ROUTE"
+  #endif
 #endif
 
     /* Track PCM level at ingress so stats work even without BT connection */
@@ -442,15 +460,32 @@ void uart_audio_init(void)
     ESP_LOGI(UART_AUDIO_TAG, "I2S test tone enabled: %d Hz amp=%d", I2S_OUTPUT_TEST_TONE_HZ, I2S_OUTPUT_TEST_TONE_AMP);
     xTaskCreate(uart_audio_i2s_tone_task, "i2sTone", 3072, NULL, configMAX_PRIORITIES - 5, &s_i2s_tone_task);
 #else
+  #if UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_MIXED
     audio_mixer_init(I2S_OUTPUT_DEFAULT_RATE);
     audio_mixer_set_enabled(true);
+    ESP_LOGI(UART_AUDIO_TAG, "I2S route: mixed (UART + BT)");
+  #elif UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_UART_ONLY
+    ESP_LOGI(UART_AUDIO_TAG, "I2S route: UART only (direct)");
+  #elif UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_BT_ONLY
+    ESP_LOGI(UART_AUDIO_TAG, "I2S route: BT only (direct)");
+  #else
+  #error "Invalid UART_AUDIO_I2S_ROUTE"
+  #endif
 #endif
 }
 
 void uart_audio_send_downlink(const uint8_t *data, size_t len)
 {
 #if !I2S_OUTPUT_USE_TEST_TONE
+  #if UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_MIXED
     audio_mixer_push_bt(data, len);
+  #elif UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_UART_ONLY
+    /* BT source is not used for I2S in UART-only route. */
+  #elif UART_AUDIO_I2S_ROUTE == UART_AUDIO_I2S_ROUTE_BT_ONLY
+    i2s_output_write(data, len);
+  #else
+  #error "Invalid UART_AUDIO_I2S_ROUTE"
+  #endif
 #endif
     uart_audio_send_packet(0, data, len);
 }
