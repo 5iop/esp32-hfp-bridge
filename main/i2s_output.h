@@ -16,7 +16,7 @@
 /* Test source switch:
  * 0 = normal path (play received PCM via i2s_output_write)
  * 1 = ignore received PCM for DAC and output built-in test tone */
-#define I2S_OUTPUT_USE_TEST_TONE    1
+#define I2S_OUTPUT_USE_TEST_TONE    0
 #define I2S_OUTPUT_TEST_TONE_HZ     1000
 #define I2S_OUTPUT_TEST_TONE_AMP    12000
 
