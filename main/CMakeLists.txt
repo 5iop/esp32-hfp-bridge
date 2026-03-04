@@ -4,5 +4,6 @@ idf_component_register(SRCS "app_hf_msg_prs.c"
                             "bt_app_hf.c"
                             "gpio_pcm_config.c"
                             "uart_audio.c"
+                            "i2s_output.c"
                             "main.c"
                     INCLUDE_DIRS ".")

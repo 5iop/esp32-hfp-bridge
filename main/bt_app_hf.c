@@ -28,6 +28,7 @@
 #include "sys/time.h"
 #include "sdkconfig.h"
 #include "uart_audio.h"
+#include "i2s_output.h"
 
 const char *c_hf_evt_str[] = {
     "CONNECTION_STATE_EVT",              /*!< connection state changed event */
@@ -387,6 +388,12 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
                 (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC);
 
             if (audio_connected) {
+#if !I2S_OUTPUT_ALWAYS_ON
+                /* mSBC = 16 kHz, CVSD = 8 kHz */
+                int i2s_rate = (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC)
+                               ? 16000 : 8000;
+                i2s_output_init(i2s_rate);
+#endif
                 uart_audio_init();
                 uart_audio_set_audio_connected(true);
                 esp_hf_client_register_data_callback(bt_app_hf_client_incoming_cb,
@@ -397,6 +404,9 @@ void bt_app_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
                 // so we won't poke the BT stack when air mode is no longer valid.
                 uart_audio_set_audio_connected(false);
                 uart_audio_flush_uplink();
+#if !I2S_OUTPUT_ALWAYS_ON
+                i2s_output_deinit();
+#endif
                 uart_audio_send_control_event("evt:audio_disconnected");
             }
     #endif /* #if CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI */

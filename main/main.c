@@ -25,12 +25,14 @@
 #include "gpio_pcm_config.h"
 #include "esp_console.h"
 #include "app_hf_msg_set.h"
+#include "i2s_output.h"
+#include "uart_audio.h"
 
 esp_bd_addr_t peer_addr = {0};
 static char peer_bdname[ESP_BT_GAP_MAX_BDNAME_LEN + 1];
 static uint8_t peer_bdname_len;
 
-static const char remote_device_name[] = "ESP_HFP_AG";
+static const char remote_device_name[] = "ESP32_HFP_BRIDGE";
 
 static bool get_name_from_eir(uint8_t *eir, char *bdname, uint8_t *bdname_len)
 {
@@ -159,6 +161,11 @@ void app_main(void)
     }
     ESP_ERROR_CHECK( ret );
 
+#if I2S_OUTPUT_ALWAYS_ON
+    i2s_output_init(I2S_OUTPUT_DEFAULT_RATE);
+    uart_audio_init();
+#endif
+
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
 
     esp_err_t err;
@@ -229,7 +236,7 @@ static void bt_hf_client_hdl_stack_evt(uint16_t event, void *p_param)
     case BT_APP_EVT_STACK_UP: {
         /* set up device name */
         char *dev_name = "ESP32_HFP_HF_BRIDGE";
-        esp_bt_dev_set_device_name(dev_name);
+        esp_bt_dev_set_device_name(remote_device_name);
 
         /* register GAP callback function */
         esp_bt_gap_register_callback(esp_bt_gap_cb);

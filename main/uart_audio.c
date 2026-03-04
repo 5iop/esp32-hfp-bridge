@@ -15,6 +15,7 @@
 #include "driver/uart.h"
 #include "esp_hf_client_api.h"
 #include "bt_app_hf.h"
+#include "i2s_output.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
@@ -66,6 +67,43 @@ static volatile bool s_audio_connected;
 
 static void uart_audio_ul_flush_internal(void);
 static size_t cobs_encode(const uint8_t *input, size_t length, uint8_t *output);
+
+#if I2S_OUTPUT_USE_TEST_TONE
+static uint32_t s_i2s_test_phase_q32;
+static TaskHandle_t s_i2s_tone_task;
+
+static void uart_audio_i2s_write_test_tone(size_t requested_bytes)
+{
+    size_t bytes = requested_bytes & ~((size_t)1); // int16 alignment
+    if (bytes == 0) {
+        return;
+    }
+    if (bytes > UART_AUDIO_MAX_PAYLOAD) {
+        bytes = UART_AUDIO_MAX_PAYLOAD;
+    }
+
+    int16_t pcm[UART_AUDIO_MAX_PAYLOAD / 2];
+    size_t samples = bytes / 2;
+    uint32_t step_q32 = (uint32_t)(((uint64_t)I2S_OUTPUT_TEST_TONE_HZ << 32) / I2S_OUTPUT_DEFAULT_RATE);
+
+    for (size_t i = 0; i < samples; i++) {
+        s_i2s_test_phase_q32 += step_q32;
+        pcm[i] = (s_i2s_test_phase_q32 & 0x80000000U) ? I2S_OUTPUT_TEST_TONE_AMP : -I2S_OUTPUT_TEST_TONE_AMP;
+    }
+
+    i2s_output_write_direct((const uint8_t *)pcm, samples * 2);
+}
+
+static void uart_audio_i2s_tone_task(void *arg)
+{
+    (void)arg;
+    const TickType_t delay_ticks = pdMS_TO_TICKS(8); // ~7.5ms per 240 bytes @16k
+    while (true) {
+        uart_audio_i2s_write_test_tone(240);
+        vTaskDelay(delay_ticks);
+    }
+}
+#endif
 
 static void uart_audio_send_packet(uint8_t dir, const uint8_t *data, size_t len)
 {
@@ -141,16 +179,25 @@ static void uart_audio_stats_timer_cb(void *arg)
 
     uint16_t peak = s_ul_last_peak;
     uint32_t mean_abs = s_ul_last_mean_abs;
+
+    uint32_t i2s_rb_in = 0, i2s_rb_drop = 0, i2s_dma_out = 0;
+    i2s_output_get_stats(&i2s_rb_in, &i2s_rb_drop, &i2s_dma_out);
+
     ESP_LOGI(
         UART_AUDIO_TAG,
-        "UL stats: rx_bytes=%" PRIu32 " tx_bytes=%" PRIu32 " avail=%u rb_drop=%" PRIu32 " tx_drop=%" PRIu32 " pcm_peak=%u pcm_mean_abs=%" PRIu32,
+        "UL stats: rx=%" PRIu32 " tx=%" PRIu32 " avail=%u rb_drop=%" PRIu32 " tx_drop=%" PRIu32
+        " pcm_peak=%u mean=%" PRIu32
+        " | I2S rb_in=%" PRIu32 " rb_drop=%" PRIu32 " dma_out=%" PRIu32,
         s_ul_rx_bytes,
         s_ul_tx_bytes,
         (unsigned)avail,
         s_ul_rb_dropped,
         s_tx_rb_dropped,
         (unsigned)peak,
-        mean_abs);
+        mean_abs,
+        i2s_rb_in,
+        i2s_rb_drop,
+        i2s_dma_out);
 }
 
 static TaskHandle_t s_rx_task;
@@ -267,6 +314,30 @@ static void uart_audio_handle_packet(const uint8_t *pkt, size_t pkt_len)
         uart_audio_ul_flush_internal();
     }
 
+    /* Forward to I2S DAC (or ignore packet audio in test-tone mode). */
+#if I2S_OUTPUT_USE_TEST_TONE
+    (void)len;
+#else
+    i2s_output_write(&pkt[UART_AUDIO_HDR_SIZE], len);
+#endif
+
+    /* Track PCM level at ingress so stats work even without BT connection */
+    const int16_t *s16 = (const int16_t *)&pkt[UART_AUDIO_HDR_SIZE];
+    size_t samples = len / 2;
+    if (samples > 0) {
+        size_t n = samples > 120 ? 120 : samples;
+        uint32_t sum_abs = 0;
+        uint16_t peak = 0;
+        for (size_t i = 0; i < n; i++) {
+            int32_t v = s16[i];
+            if (v < 0) v = -v;
+            sum_abs += (uint32_t)v;
+            if ((uint32_t)v > peak) peak = (uint16_t)v;
+        }
+        s_ul_last_peak = peak;
+        s_ul_last_mean_abs = sum_abs / (uint32_t)n;
+    }
+
     BaseType_t ok = xRingbufferSend(s_ul_rb, (void *)&pkt[UART_AUDIO_HDR_SIZE], len, 0);
     if (ok != pdTRUE) {
         s_ul_rb_dropped += len;
@@ -366,6 +437,10 @@ void uart_audio_init(void)
     }
 
     ESP_LOGI(UART_AUDIO_TAG, "UART2 audio ready: TX=%d RX=%d baud=%d", UART_AUDIO_TX_GPIO, UART_AUDIO_RX_GPIO, UART_AUDIO_BAUDRATE);
+#if I2S_OUTPUT_USE_TEST_TONE
+    ESP_LOGI(UART_AUDIO_TAG, "I2S test tone enabled: %d Hz amp=%d", I2S_OUTPUT_TEST_TONE_HZ, I2S_OUTPUT_TEST_TONE_AMP);
+    xTaskCreate(uart_audio_i2s_tone_task, "i2sTone", 3072, NULL, configMAX_PRIORITIES - 5, &s_i2s_tone_task);
+#endif
 }
 
 void uart_audio_send_downlink(const uint8_t *data, size_t len)
@@ -446,30 +521,6 @@ bool uart_audio_try_get_uplink(uint8_t *out, size_t len)
         }
         portEXIT_CRITICAL(&s_ul_mux);
         return false;
-    }
-
-    // Track a quick PCM level estimate for debugging.
-    // Assumes uplink is PCM16LE.
-    const int16_t *s16 = (const int16_t *)out;
-    size_t samples = len / 2;
-    if (samples > 0) {
-        if (samples > 120) {
-            samples = 120;
-        }
-        uint32_t sum_abs = 0;
-        uint16_t peak = 0;
-        for (size_t i = 0; i < samples; i++) {
-            int32_t v = s16[i];
-            if (v < 0) {
-                v = -v;
-            }
-            sum_abs += (uint32_t)v;
-            if ((uint32_t)v > peak) {
-                peak = (uint16_t)v;
-            }
-        }
-        s_ul_last_peak = peak;
-        s_ul_last_mean_abs = sum_abs / (uint32_t)samples;
     }
 
     portENTER_CRITICAL(&s_ul_mux);
