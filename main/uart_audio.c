@@ -55,7 +55,7 @@
 #define UART_AUDIO_I2S_ROUTE_MIXED      0
 #define UART_AUDIO_I2S_ROUTE_UART_ONLY  1
 #define UART_AUDIO_I2S_ROUTE_BT_ONLY    2
-#define UART_AUDIO_I2S_ROUTE            UART_AUDIO_I2S_ROUTE_UART_ONLY
+#define UART_AUDIO_I2S_ROUTE            UART_AUDIO_I2S_ROUTE_MIXED
 
 static RingbufHandle_t s_tx_rb;
 static RingbufHandle_t s_ul_rb;
