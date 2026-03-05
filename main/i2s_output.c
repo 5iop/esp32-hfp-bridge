@@ -54,8 +54,8 @@ static void i2s_output_write_mono_blocking(const uint8_t *data, size_t len)
         size_t mono_samples = chunk / 2;
 
         for (size_t i = 0; i < mono_samples; i++) {
-            stereo_buf[i * 2] = mono[i];
-            stereo_buf[i * 2 + 1] = 0;
+            stereo_buf[i * 2]     = mono[i];
+            stereo_buf[i * 2 + 1] = mono[i];
         }
 
         size_t bytes_written = 0;
