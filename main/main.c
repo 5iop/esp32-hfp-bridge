@@ -235,7 +235,6 @@ static void bt_hf_client_hdl_stack_evt(uint16_t event, void *p_param)
     switch (event) {
     case BT_APP_EVT_STACK_UP: {
         /* set up device name */
-        char *dev_name = "ESP32_HFP_HF_BRIDGE";
         esp_bt_dev_set_device_name(remote_device_name);
 
         /* register GAP callback function */
